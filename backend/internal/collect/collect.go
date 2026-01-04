@@ -2,168 +2,289 @@ package collect
 
 import (
 	"context"
-	"log"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/shirou/gopsutil/v3/cpu"
 	"github.com/shirou/gopsutil/v3/disk"
 	"github.com/shirou/gopsutil/v3/mem"
 	"github.com/shirou/gopsutil/v3/net"
+
+	"github.com/kebab0o/sysdash/backend/internal/detector"
+	"github.com/kebab0o/sysdash/backend/internal/types"
 )
 
-type CPUPoint struct {
-	At    time.Time `json:"t"`
-	Usage float64   `json:"v"`
-}
-type MemPoint struct {
-	At      time.Time `json:"t"`
-	UsedPct float64   `json:"v"`
-}
-type DiskPoint struct {
-	At      time.Time `json:"t"`
-	Mount   string    `json:"mount"`
-	UsedPct float64   `json:"usedPct"`
-	UsedGB  float64   `json:"usedGB"`
-	TotalGB float64   `json:"totalGB"`
-}
-type DiskIOPoint struct {
-	At       time.Time `json:"t"`
-	ReadMBs  float64   `json:"readMBs"`
-	WriteMBs float64   `json:"writeMBs"`
-}
-type NetPoint struct {
-	At    time.Time `json:"t"`
-	RXkBs float64   `json:"rxKBs"`
-	TXkBs float64   `json:"txKBs"`
-}
-
-type Sink interface {
-	SaveCPU(CPUPoint) error
-	SaveMem(MemPoint) error
-	SaveDisk(DiskPoint) error
-	SaveDiskIO(DiskIOPoint) error
-	SaveNet(NetPoint) error
-	PruneOlderThan(time.Time) error
-	LastCollector() time.Time
+type Saver interface {
+	SaveCPU(types.CPUPoint) error
+	SaveMem(types.MemPoint) error
+	SaveDisk(types.DiskPoint) error
+	SaveDiskIO(types.DiskIOPoint) error
+	SaveNet(types.NetPoint) error
+	SaveAnomaly(types.AnomalyEvent) error
+	SetAIStatus(types.AIStatus)
+	SetTopProcesses([]types.ProcessInfo)
 	SetLastCollector(time.Time)
 }
 
+type AIEngine interface {
+	Update(at time.Time, v types.AIVector, suspect *types.ProcessInfo) (*types.AnomalyEvent, types.AIStatus)
+}
+
+type ProcSampler interface {
+	Top(limit int) []types.ProcessInfo
+}
+
 var (
-	prevDiskRead  uint64
-	prevDiskWrite uint64
-	prevNetRx     uint64
-	prevNetTx     uint64
-	prevAt        time.Time
+	mu sync.Mutex
+
+	// Disk delta
+	lastDiskReadBytes  uint64
+	lastDiskWriteBytes uint64
+	lastDiskAt         time.Time
+	haveDiskBaseline   bool
+
+	// Net delta
+	lastNetRxBytes  uint64
+	lastNetTxBytes  uint64
+	lastNetAt       time.Time
+	haveNetBaseline bool
 )
 
-func Start(ctx context.Context, sink Sink, interval time.Duration) {
-	t := time.NewTicker(interval)
+func Start(ctx context.Context, s Saver, det *detector.Detector, ai AIEngine, procs ProcSampler, period time.Duration) {
+	mu.Lock()
+	lastDiskAt = time.Now()
+	lastNetAt = lastDiskAt
+	haveDiskBaseline = false
+	haveNetBaseline = false
+	mu.Unlock()
+
+	t := time.NewTicker(period)
 	defer t.Stop()
 
-	collectOnce(sink, interval) // prime immediately
+	// immediate run
+	sample(s, det, ai, procs, period)
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			collectOnce(sink, interval)
+			sample(s, det, ai, procs, period)
 		}
 	}
 }
 
-func collectOnce(sink Sink, interval time.Duration) {
+func sample(s Saver, det *detector.Detector, ai AIEngine, procs ProcSampler, period time.Duration) {
 	now := time.Now().UTC()
 
-	if err := collectCPU(sink, now); err != nil {
-		log.Printf("cpu: %v", err)
-	}
-	if err := collectMem(sink, now); err != nil {
-		log.Printf("mem: %v", err)
-	}
-	if err := collectDiskUsage(sink, now); err != nil {
-		log.Printf("disk: %v", err)
-	}
-	if err := collectDiskIO(sink, now, interval); err != nil {
-		log.Printf("diskio: %v", err)
-	}
-	if err := collectNet(sink, now, interval); err != nil {
-		log.Printf("net: %v", err)
-	}
-
-	sink.SetLastCollector(now)
-}
-
-func collectCPU(sink Sink, at time.Time) error {
-	pcts, err := cpu.Percent(time.Second, false)
-	if err != nil || len(pcts) == 0 {
-		return err
-	}
-	return sink.SaveCPU(CPUPoint{At: at, Usage: pcts[0]})
-}
-
-func collectMem(sink Sink, at time.Time) error {
-	vm, err := mem.VirtualMemory()
-	if err != nil {
-		return err
-	}
-	return sink.SaveMem(MemPoint{At: at, UsedPct: vm.UsedPercent})
-}
-
-func collectDiskUsage(sink Sink, at time.Time) error {
-	parts, err := disk.Partitions(true)
-	if err != nil {
-		return err
-	}
-	gb := func(b uint64) float64 { return float64(b) / (1024 * 1024 * 1024) }
-	for _, p := range parts {
-		u, err := disk.Usage(p.Mountpoint)
-		if err != nil || u.Total == 0 {
-			continue
+	// process snapshot (top N)
+	var suspect *types.ProcessInfo
+	if procs != nil {
+		ps := procs.Top(5)
+		if len(ps) > 0 {
+			sp := ps[0]
+			suspect = &sp
 		}
-		_ = sink.SaveDisk(DiskPoint{
-			At: at, Mount: p.Mountpoint, UsedPct: u.UsedPercent, UsedGB: gb(u.Used), TotalGB: gb(u.Total),
-		})
+		s.SetTopProcesses(ps)
 	}
-	return nil
+
+	// CPU
+	cpuV := 0.0
+	if vals, err := cpu.Percent(0, false); err == nil && len(vals) > 0 {
+		cpuV = vals[0]
+		_ = s.SaveCPU(types.CPUPoint{At: now, V: cpuV})
+		if det != nil {
+			if ev := det.Update("cpu", cpuV, now); ev != nil {
+				_ = s.SaveAnomaly(*ev)
+			}
+		}
+	}
+
+	// Mem
+	memV := 0.0
+	if vm, err := mem.VirtualMemory(); err == nil {
+		memV = vm.UsedPercent
+		_ = s.SaveMem(types.MemPoint{At: now, V: memV})
+		if det != nil {
+			if ev := det.Update("mem", memV, now); ev != nil {
+				_ = s.SaveAnomaly(*ev)
+			}
+		}
+	}
+
+	// Disk by mount
+	var maxDisk float64
+	var maxMount string
+	if parts, err := disk.Partitions(false); err == nil {
+		for _, p := range parts {
+			mount := normalizeMount(p.Mountpoint)
+			if mount == "" {
+				continue
+			}
+			if u, err := disk.Usage(mount); err == nil && u.Total > 0 {
+				_ = s.SaveDisk(types.DiskPoint{
+					At:      now,
+					Mount:   mount,
+					UsedPct: u.UsedPercent,
+					UsedGB:  bytesToGB(u.Used),
+					TotalGB: bytesToGB(u.Total),
+				})
+				if u.UsedPercent > maxDisk {
+					maxDisk = u.UsedPercent
+					maxMount = mount
+				}
+			}
+		}
+	}
+	if maxMount != "" && det != nil {
+		if ev := det.Update("disk", maxDisk, now); ev != nil {
+			if ev.Reason == "" {
+				ev.Reason = "peak mount " + maxMount
+			} else {
+				ev.Reason += " (" + maxMount + ")"
+			}
+			_ = s.SaveAnomaly(*ev)
+		}
+	}
+
+	// Disk IO MB/s
+	rd, wd := diskIOMetrics(period)
+	_ = s.SaveDiskIO(types.DiskIOPoint{At: now, ReadMBs: rd, WriteMBs: wd})
+	if det != nil {
+		if ev := det.Update("diskio", rd+wd, now); ev != nil {
+			_ = s.SaveAnomaly(*ev)
+		}
+	}
+
+	// Net KB/s
+	rx, tx := netIOMetrics(period)
+	_ = s.SaveNet(types.NetPoint{At: now, RxKBs: rx, TxKBs: tx})
+	if det != nil {
+		if ev := det.Update("net", rx+tx, now); ev != nil {
+			_ = s.SaveAnomaly(*ev)
+		}
+	}
+
+	// AI vector + anomaly
+	if ai != nil {
+		vec := types.AIVector{
+			CPU:       cpuV,
+			Mem:       memV,
+			DiskUsed:  maxDisk,
+			DiskRead:  rd,
+			DiskWrite: wd,
+			NetRx:     rx,
+			NetTx:     tx,
+		}
+		ev, st := ai.Update(now, vec, suspect)
+		s.SetAIStatus(st)
+		if ev != nil {
+			_ = s.SaveAnomaly(*ev)
+		}
+	}
+
+	s.SetLastCollector(now)
 }
 
-// simple per-interval rate calc using deltas
-func collectDiskIO(sink Sink, at time.Time, interval time.Duration) error {
+func diskIOMetrics(period time.Duration) (readMBs float64, writeMBs float64) {
 	stats, err := disk.IOCounters()
 	if err != nil || len(stats) == 0 {
-		return err
+		return 0, 0
 	}
-	var r, w uint64
+	var totalRead, totalWrite uint64
 	for _, v := range stats {
-		r += v.ReadBytes
-		w += v.WriteBytes
+		totalRead += v.ReadBytes
+		totalWrite += v.WriteBytes
 	}
-	if !prevAt.IsZero() {
-		sec := at.Sub(prevAt).Seconds()
-		readMBs := (float64(r-prevDiskRead) / (1024 * 1024)) / sec
-		writeMBs := (float64(w-prevDiskWrite) / (1024 * 1024)) / sec
-		_ = sink.SaveDiskIO(DiskIOPoint{At: at, ReadMBs: readMBs, WriteMBs: writeMBs})
-	} else {
-		_ = sink.SaveDiskIO(DiskIOPoint{At: at, ReadMBs: 0, WriteMBs: 0})
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	now := time.Now()
+	sec := now.Sub(lastDiskAt).Seconds()
+	if sec <= 0 {
+		sec = period.Seconds()
 	}
-	prevDiskRead, prevDiskWrite, prevAt = r, w, at
-	return nil
+
+	if !haveDiskBaseline {
+		lastDiskReadBytes = totalRead
+		lastDiskWriteBytes = totalWrite
+		lastDiskAt = now
+		haveDiskBaseline = true
+		return 0, 0
+	}
+
+	rd := float64(totalRead-lastDiskReadBytes) / (1024.0 * 1024.0) / sec
+	wd := float64(totalWrite-lastDiskWriteBytes) / (1024.0 * 1024.0) / sec
+	if rd < 0 {
+		rd = 0
+	}
+	if wd < 0 {
+		wd = 0
+	}
+
+	lastDiskReadBytes = totalRead
+	lastDiskWriteBytes = totalWrite
+	lastDiskAt = now
+	return rd, wd
 }
 
-func collectNet(sink Sink, at time.Time, interval time.Duration) error {
-	stats, err := net.IOCounters(false) // aggregate
+func netIOMetrics(period time.Duration) (rxKBs float64, txKBs float64) {
+	stats, err := net.IOCounters(false)
 	if err != nil || len(stats) == 0 {
-		return err
+		return 0, 0
 	}
-	s := stats[0]
-	if !prevAt.IsZero() {
-		sec := at.Sub(prevAt).Seconds()
-		rxKBs := (float64(s.BytesRecv-prevNetRx) / 1024) / sec
-		txKBs := (float64(s.BytesSent-prevNetTx) / 1024) / sec
-		_ = sink.SaveNet(NetPoint{At: at, RXkBs: rxKBs, TXkBs: txKBs})
-	} else {
-		_ = sink.SaveNet(NetPoint{At: at, RXkBs: 0, TXkBs: 0})
+	rx := stats[0].BytesRecv
+	tx := stats[0].BytesSent
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	now := time.Now()
+	sec := now.Sub(lastNetAt).Seconds()
+	if sec <= 0 {
+		sec = period.Seconds()
 	}
-	prevNetRx, prevNetTx = s.BytesRecv, s.BytesSent
-	return nil
+
+	if !haveNetBaseline {
+		lastNetRxBytes = rx
+		lastNetTxBytes = tx
+		lastNetAt = now
+		haveNetBaseline = true
+		return 0, 0
+	}
+
+	rxRate := float64(rx-lastNetRxBytes) / 1024.0 / sec
+	txRate := float64(tx-lastNetTxBytes) / 1024.0 / sec
+	if rxRate < 0 {
+		rxRate = 0
+	}
+	if txRate < 0 {
+		txRate = 0
+	}
+
+	lastNetRxBytes = rx
+	lastNetTxBytes = tx
+	lastNetAt = now
+	return rxRate, txRate
+}
+
+func bytesToGB(b uint64) float64 { return float64(b) / 1024.0 / 1024.0 / 1024.0 }
+
+func normalizeMount(m string) string {
+	if m == "" {
+		return ""
+	}
+	// Windows drives normalization: keep "C:\", "D:\", etc.
+	if runtime.GOOS == "windows" {
+		m = strings.TrimSpace(m)
+		m = filepath.Clean(m)
+		if len(m) >= 2 && strings.HasSuffix(m, `:`) {
+			m += `\`
+		}
+	}
+	return m
 }
